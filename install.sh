@@ -186,7 +186,29 @@ else
   log "已跳过 /etc/pam.d/polkit-1 配置 (--no-polkit-pam)。"
 fi
 
-# 6. 重载 systemd 并启动 fprintd 验证
+# 6. 规避 GNOME 51+ (Arch) 锁屏 switchable-authentication 死循环 Bug
+#    Arch 未安装 gdm-switchable-auth，但 GNOME 51 默认开启了
+#    org.gnome.login-screen enable-switchable-authentication=true，
+#    与 gdm-fingerprint 并存时会导致锁屏拉起数百个 gdm-password 进程、
+#    撑爆 FD 引发强制注销并触发 pam_faillock 锁定。
+if [[ ! -f /usr/lib/pam.d/gdm-switchable-auth && ! -f /etc/pam.d/gdm-switchable-auth ]] \
+   && command -v gsettings >/dev/null 2>&1 \
+   && gsettings list-keys org.gnome.login-screen 2>/dev/null | grep -qx 'enable-switchable-authentication'; then
+  if [[ -n "$TARGET_USER" && "$TARGET_USER" != "root" ]]; then
+    USER_UID="$(id -u "$TARGET_USER")"
+    if [[ -S "/run/user/${USER_UID}/bus" ]]; then
+      su - "$TARGET_USER" -c "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${USER_UID}/bus gsettings set org.gnome.login-screen enable-switchable-authentication false" \
+        && log "已为用户 '${TARGET_USER}' 关闭 org.gnome.login-screen enable-switchable-authentication（修复 GNOME 51 锁屏注销 Bug）。" \
+        || warn "未能自动设置 gsettings，请以普通用户手动执行: gsettings set org.gnome.login-screen enable-switchable-authentication false"
+    elif command -v dbus-run-session >/dev/null 2>&1; then
+      su - "$TARGET_USER" -c "dbus-run-session -- gsettings set org.gnome.login-screen enable-switchable-authentication false" \
+        && log "已为用户 '${TARGET_USER}' 关闭 org.gnome.login-screen enable-switchable-authentication。" \
+        || warn "未能自动设置 gsettings，请以普通用户手动执行: gsettings set org.gnome.login-screen enable-switchable-authentication false"
+    fi
+  fi
+fi
+
+# 7. 重载 systemd 并启动 fprintd 验证
 log "正在重载 systemd 并重启 fprintd.service..."
 systemctl daemon-reload
 systemctl restart fprintd.service

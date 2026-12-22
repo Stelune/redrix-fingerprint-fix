@@ -32,7 +32,8 @@
    - **持久化加密种子与上下文**：原 MR 每次 `crfpmoc_open()` 都随机生成新的 `seed` 与 `context`，导致 `fprintd` 空闲退出或重启后所有已录入指纹失效（`EC_RES_UNAVAILABLE`）。已修复为将 64 字节密钥持久化保存到 `/var/lib/fprint/.crfpmoc_keys`（权限 `0600`）。
 2. **放行 systemd 设备沙箱**：`fprintd.service` 默认启用严格设备隔离，安装 `/etc/systemd/system/fprintd.service.d/cros_fp.conf` 显式授权 `DeviceAllow=/dev/cros_fp rw`。
 3. **打通全场景指纹认证**：
-   - **GNOME 锁屏 / GDM 登录**：GDM 默认通过 `gdm-fingerprint` 接入 `pam_fprintd.so`，录入指纹后自动生效。
+   - **GNOME 锁屏**：GDM 默认通过 `gdm-fingerprint` 接入 `pam_fprintd.so`，录入指纹后自动生效。（注：GNOME 51 上游已刻意禁用首次开机登录界面的指纹登录，仅保留锁屏/重认证场景。）
+   - **修复 GNOME 51 锁屏注销与 `faillock` 锁定 Bug**：Arch Linux 默认未安装 SSSD 的 `gdm-switchable-auth` PAM 模块，但 GNOME 51 默认启用了 `org.gnome.login-screen enable-switchable-authentication = true`，与 `gdm-fingerprint` 同时启用时会在锁屏/休眠唤醒后触发认证器死循环，瞬间拉起 200+ 个 `gdm-password` 进程撑爆 FD 导致会话强制注销并触发 `pam_faillock` 锁定。本脚本会自动检测并在缺少 `gdm-switchable-auth` 时关闭该项设置。
    - **终端 `sudo`**：自动备份并修改 `/etc/pam.d/sudo`，在首个 `auth` 规则前插入 `auth sufficient pam_fprintd.so`。
    - **Polkit 图形授权弹窗**：自动备份并修改 `/etc/pam.d/polkit-1`，在首个 `auth` 规则前插入 `auth sufficient pam_fprintd.so`。
 
