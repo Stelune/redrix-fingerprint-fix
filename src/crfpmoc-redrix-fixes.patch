@@ -1,0 +1,573 @@
+--- a/libfprint/drivers/crfpmoc/crfpmoc.h	2026-07-25 02:15:44.000000000 +0800
++++ b/libfprint/drivers/crfpmoc/crfpmoc.h	2026-12-22 23:25:01.023136567 +0800
+@@ -105,8 +105,21 @@
+ #define CRFPMOC_FP_FRAME_GET_BUFFER_INDEX(offset) ((offset) >> FP_FRAME_INDEX_SHIFT)
+ #define CRFPMOC_FP_FRAME_OFFSET_MASK 0x0FFFFFFF
+ 
++#define CRFPMOC_EC_CMD_GET_CMD_VERSIONS 0x0008
+ #define CRFPMOC_EC_CMD_GET_PROTOCOL_INFO 0x000B
+ 
++#define CRFPMOC_FP_MAX_CAPTURE_TYPES 10
++
++struct crfpmoc_ec_params_get_cmd_versions_v1
++{
++  guint16 cmd;
++} __attribute__((packed));
++
++struct crfpmoc_ec_response_get_cmd_versions
++{
++  guint32 version_mask;
++} __attribute__((packed));
++
+ #define CRFPMOC_EC_CMD_FP_ENC_STATUS 0x0409
+ 
+ /* FP TPM seed has been set or not */
+@@ -242,6 +255,33 @@
+   guint32 template_version; /* version of the template format */
+ } __attribute__((packed));
+ 
++struct crfpmoc_fp_sensor_info
++{
++  /* Sensor identification */
++  guint32 vendor_id;
++  guint32 product_id;
++  guint32 model_id;
++  guint32 version;
++  guint16 num_capture_types;
++  guint16 errors;
++} __attribute__((packed));
++
++struct crfpmoc_fp_template_info
++{
++  /* Template/finger current information */
++  guint32 template_size;    /* max template size in bytes */
++  guint16 template_max;     /* maximum number of fingers/templates */
++  guint16 template_valid;   /* number of valid fingers/templates */
++  guint32 template_dirty;   /* bitmap of templates with MCU side changes */
++  guint32 template_version; /* version of the template format */
++} __attribute__((packed));
++
++struct crfpmoc_ec_response_fp_info_v2
++{
++  struct crfpmoc_fp_sensor_info   sensor_info;
++  struct crfpmoc_fp_template_info template_info;
++} __attribute__((packed));
++
+ /* Note: used in crfpmoc_ec_response_get_next_data_v1 */
+ struct crfpmoc_ec_response_motion_sense_fifo_info
+ {
+@@ -446,8 +486,9 @@
+ /* Open state machine states
+  */
+ enum {
+-  OPEN_GET_PROTO_INFO, /* Query protocol info (max in/out sizes) */
+-  OPEN_GET_FP_INFO,    /* Query fingerprint sensor info */
++  OPEN_GET_PROTO_INFO,      /* Query protocol info (max in/out sizes) */
++  OPEN_GET_FP_INFO_VERSION, /* Query supported EC_CMD_FP_INFO versions */
++  OPEN_GET_FP_INFO,         /* Query fingerprint sensor info */
+   OPEN_STATES,
+ };
+ 
+--- a/libfprint/drivers/crfpmoc/crfpmoc.c	2026-07-25 02:15:44.000000000 +0800
++++ b/libfprint/drivers/crfpmoc/crfpmoc.c	2026-12-23 00:23:03.309042291 +0800
+@@ -23,6 +23,8 @@
+ 
+ #define FP_COMPONENT "crfpmoc"
+ 
++#include <fcntl.h>
++#include <unistd.h>
+ #include <glib-unix.h>
+ #include <gio/gunixinputstream.h>
+ 
+@@ -38,6 +40,7 @@
+   guint16  max_outsize;
+   guint16  max_templates;
+   guint16  template_size;
++  guint8   fp_info_version;
+ 
+   guint8   seed[CRFPMOC_FP_CONTEXT_TPM_BYTES];
+   guint8   context[CRFPMOC_FP_CONTEXT_USERID_BYTES];
+@@ -403,7 +406,7 @@
+  * to see if a timeout is active.
+  */
+ static gboolean
+-crfpmoc_read_bytes (gpointer user_data)
++crfpmoc_read_bytes (GObject *pollable_stream, gpointer user_data)
+ {
+   g_autoptr(GError) error = NULL;
+   FpiSsm *ssm = user_data;
+@@ -412,6 +415,8 @@
+   struct crfpmoc_ec_response_get_next_event_v1 buffer = {0};
+   gssize rv;
+ 
++  (void) pollable_stream;
++
+   fp_dbg ("crfpmoc_read_bytes: called");
+ 
+   /* If there is an active timeout on this state machine remove it */
+@@ -593,8 +598,9 @@
+   GSource *poll_source = g_pollable_input_stream_create_source (
+     G_POLLABLE_INPUT_STREAM (data->poll_input_stream),
+     fpi_device_get_cancellable (device));
+-  g_source_set_callback (poll_source, crfpmoc_read_bytes, ssm, NULL);
++  g_source_set_callback (poll_source, G_SOURCE_FUNC (crfpmoc_read_bytes), ssm, NULL);
+   data->poll_source = g_source_attach (poll_source, NULL);
++  g_source_unref (poll_source);
+ }
+ 
+ /* Enable device event reporting and queue a callback when there is
+@@ -723,7 +729,8 @@
+       data->clear_step = 1;
+       p.mode = CRFPMOC_FP_MODE_RESET_SENSOR;
+       new_transfer = crfpmoc_ec_transfer_new_cmd (device, CRFPMOC_EC_CMD_FP_MODE, 0,
+-                                                  &p, sizeof (p), 0);
++                                                  &p, sizeof (p),
++                                                  sizeof (struct crfpmoc_ec_response_fp_mode));
+       crfpmoc_ec_transfer_submit_cmd (new_transfer, fpi_device_get_cancellable (device),
+                                       crfpmoc_clear_storage_cb, ssm);
+     }
+@@ -733,28 +740,112 @@
+     }
+ }
+ 
++static CrfpMocEcTransfer *
++crfpmoc_fp_info_transfer_new (FpDevice *device)
++{
++  FpiDeviceCrfpMoc *self = FPI_DEVICE_CRFPMOC (device);
++  guint8 ver = self->fp_info_version ? self->fp_info_version : 1;
++  gsize insize;
++
++  if (ver >= 2)
++    {
++      gsize frame_size = (ver >= 3) ? 20 : 16;
++      insize = sizeof (struct crfpmoc_ec_response_fp_info_v2) +
++               CRFPMOC_FP_MAX_CAPTURE_TYPES * frame_size;
++      if (self->max_insize > 0 && insize > self->max_insize)
++        insize = self->max_insize;
++    }
++  else
++    {
++      insize = sizeof (struct crfpmoc_ec_response_fp_info);
++    }
++
++  return crfpmoc_ec_transfer_new_cmd (device, CRFPMOC_EC_CMD_FP_INFO, ver,
++                                      NULL, 0, insize);
++}
++
++static void
++crfpmoc_get_fp_info_template_counts (FpiDeviceCrfpMoc *self,
++                                     const guint8     *indata,
++                                     guint16          *template_valid,
++                                     guint16          *template_max)
++{
++  if (self->fp_info_version >= 2)
++    {
++      const struct crfpmoc_ec_response_fp_info_v2 *r =
++        (const struct crfpmoc_ec_response_fp_info_v2 *) indata;
++      if (template_valid)
++        *template_valid = r->template_info.template_valid;
++      if (template_max)
++        *template_max = r->template_info.template_max;
++    }
++  else
++    {
++      const struct crfpmoc_ec_response_fp_info *r =
++        (const struct crfpmoc_ec_response_fp_info *) indata;
++      if (template_valid)
++        *template_valid = r->template_valid;
++      if (template_max)
++        *template_max = r->template_max;
++    }
++}
++
+ /* Parse the device info response, vendor, version, etc. Get the state
+  * of the loaded templates and how many can be loaded as well as the
+  * size of templates. All templates have the same size on a given device.
+  */
+ static gboolean
+-crfpmoc_parse_fp_info (struct crfpmoc_ec_response_fp_info *r,
+-                       guint16                            *max_templates,
+-                       guint16                            *template_size,
+-                       GError                            **error)
++crfpmoc_parse_fp_info (FpiDeviceCrfpMoc *self,
++                       const guint8     *indata,
++                       guint16          *max_templates,
++                       guint16          *template_size,
++                       GError          **error)
+ {
+   gchar vendor[5];
+   const gchar *model = NULL;
+-
+-  vendor[0] = r->vendor_id;
+-  vendor[1] = r->vendor_id >> 8;
+-  vendor[2] = r->vendor_id >> 16;
+-  vendor[3] = r->vendor_id >> 24;
++  guint32 vendor_id, product_id, model_id, version;
++  guint32 tpl_size, tpl_dirty, tpl_version;
++  guint16 tpl_max, tpl_valid;
++
++  if (self->fp_info_version >= 2)
++    {
++      const struct crfpmoc_ec_response_fp_info_v2 *r =
++        (const struct crfpmoc_ec_response_fp_info_v2 *) indata;
++      vendor_id = r->sensor_info.vendor_id;
++      product_id = r->sensor_info.product_id;
++      model_id = r->sensor_info.model_id;
++      version = r->sensor_info.version;
++      tpl_size = r->template_info.template_size;
++      tpl_max = r->template_info.template_max;
++      tpl_valid = r->template_info.template_valid;
++      tpl_dirty = r->template_info.template_dirty;
++      tpl_version = r->template_info.template_version;
++    }
++  else
++    {
++      const struct crfpmoc_ec_response_fp_info *r =
++        (const struct crfpmoc_ec_response_fp_info *) indata;
++      vendor_id = r->vendor_id;
++      product_id = r->product_id;
++      model_id = r->model_id;
++      version = r->version;
++      tpl_size = r->template_size;
++      tpl_max = r->template_max;
++      tpl_valid = r->template_valid;
++      tpl_dirty = r->template_dirty;
++      tpl_version = r->template_version;
++      fp_dbg ("Image: size %dx%d %d bpp", r->width, r->height, r->bpp);
++    }
++
++  vendor[0] = vendor_id;
++  vendor[1] = vendor_id >> 8;
++  vendor[2] = vendor_id >> 16;
++  vendor[3] = vendor_id >> 24;
+   vendor[4] = '\0';
+ 
+   if (strcmp (vendor, "FPC ") == 0)
+     {
+-      switch ((r->model_id >> 4) & 0xfff)
++      switch ((model_id >> 4) & 0xfff)
+         {
+         case 0x021:
+           model = "FPC1025";
+@@ -769,14 +860,12 @@
+           break;
+         }
+     }
+-  fp_dbg ("Fingerprint sensor: vendor %s product %x model %x (%s) version %x",
+-          vendor, r->product_id, r->model_id, model ? model : "", r->version);
+-  fp_dbg ("Image: size %dx%d %d bpp", r->width, r->height, r->bpp);
++  fp_dbg ("Fingerprint sensor: vendor %s product %x model %x (%s) version %x (fp_info v%u)",
++          vendor, product_id, model_id, model ? model : "", version, self->fp_info_version);
+   fp_dbg ("Templates: version %d size %d count %d/%d dirty bitmap %x",
+-          r->template_version, r->template_size, r->template_valid,
+-          r->template_max, r->template_dirty);
++          tpl_version, tpl_size, tpl_valid, tpl_max, tpl_dirty);
+ 
+-  if (r->template_size == 0)
++  if (tpl_size == 0)
+     {
+       g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                            "Template size is zero, device may not be initialized.");
+@@ -784,9 +873,9 @@
+     }
+ 
+   if (max_templates)
+-    *max_templates = r->template_max;
++    *max_templates = tpl_max;
+   if (template_size)
+-    *template_size = r->template_size;
++    *template_size = tpl_size;
+ 
+   return TRUE;
+ }
+@@ -960,13 +1049,44 @@
+ }
+ 
+ static void
++crfpmoc_open_fp_info_version_cb (CrfpMocEcTransfer *transfer, GAsyncResult *res, gpointer user_data)
++{
++  g_autoptr(GError) error = NULL;
++  FpiSsm *ssm = user_data;
++  FpDevice *device = fpi_ssm_get_device (ssm);
++  FpiDeviceCrfpMoc *self = FPI_DEVICE_CRFPMOC (device);
++
++  if (!crfpmoc_ec_transfer_submit_finish (res, &error))
++    {
++      fp_dbg ("Failed to query EC_CMD_FP_INFO versions (%s), defaulting to v1",
++              error->message);
++      self->fp_info_version = 1;
++    }
++  else
++    {
++      const struct crfpmoc_ec_response_get_cmd_versions *v =
++        (const struct crfpmoc_ec_response_get_cmd_versions *) transfer->indata;
++
++      fp_dbg ("EC_CMD_FP_INFO version_mask: 0x%08x", v->version_mask);
++      if (v->version_mask & BIT (3))
++        self->fp_info_version = 3;
++      else if (v->version_mask & BIT (2))
++        self->fp_info_version = 2;
++      else
++        self->fp_info_version = 1;
++    }
++
++  fp_dbg ("Selected EC_CMD_FP_INFO version %u", self->fp_info_version);
++  fpi_ssm_next_state (ssm);
++}
++
++static void
+ crfpmoc_open_fp_info_cb (CrfpMocEcTransfer *transfer, GAsyncResult *res, gpointer user_data)
+ {
+   g_autoptr(GError) error = NULL;
+   FpiSsm *ssm = user_data;
+   FpDevice *device = fpi_ssm_get_device (ssm);
+   FpiDeviceCrfpMoc *self = FPI_DEVICE_CRFPMOC (device);
+-  struct crfpmoc_ec_response_fp_info *info;
+ 
+   if (!crfpmoc_ec_transfer_submit_finish (res, &error))
+     {
+@@ -975,9 +1095,7 @@
+       return;
+     }
+ 
+-  info = (struct crfpmoc_ec_response_fp_info *) transfer->indata;
+-
+-  if (!crfpmoc_parse_fp_info (info, &self->max_templates,
++  if (!crfpmoc_parse_fp_info (self, transfer->indata, &self->max_templates,
+                               &self->template_size, &error))
+     {
+       g_prefix_error_literal (&error, "Failed to get max templates and templates size: ");
+@@ -1002,9 +1120,21 @@
+                                       crfpmoc_open_proto_info_cb, ssm);
+       break;
+ 
++    case OPEN_GET_FP_INFO_VERSION:
++      {
++        struct crfpmoc_ec_params_get_cmd_versions_v1 p = {
++          .cmd = CRFPMOC_EC_CMD_FP_INFO,
++        };
++        transfer = crfpmoc_ec_transfer_new_cmd (device, CRFPMOC_EC_CMD_GET_CMD_VERSIONS, 1,
++                                                &p, sizeof (p),
++                                                sizeof (struct crfpmoc_ec_response_get_cmd_versions));
++        crfpmoc_ec_transfer_submit_cmd (transfer, fpi_device_get_cancellable (device),
++                                        crfpmoc_open_fp_info_version_cb, ssm);
++        break;
++      }
++
+     case OPEN_GET_FP_INFO:
+-      transfer = crfpmoc_ec_transfer_new_cmd (device, CRFPMOC_EC_CMD_FP_INFO, 1,
+-                                              NULL, 0, sizeof (struct crfpmoc_ec_response_fp_info));
++      transfer = crfpmoc_fp_info_transfer_new (device);
+       crfpmoc_ec_transfer_submit_cmd (transfer, fpi_device_get_cancellable (device),
+                                       crfpmoc_open_fp_info_cb, ssm);
+       break;
+@@ -1029,6 +1159,30 @@
+  * mode fixed test values are used so the recorded ioctl replay stays
+  * deterministic; on real hardware random values are generated.
+  */
++#define CRFPMOC_KEYS_PATH "/var/lib/fprint/.crfpmoc_keys"
++
++static void
++crfpmoc_fill_random (guint8 *buf, gsize len)
++{
++  int urand_fd = open ("/dev/urandom", O_RDONLY | O_CLOEXEC);
++  gsize done = 0;
++
++  if (urand_fd >= 0)
++    {
++      while (done < len)
++        {
++          ssize_t r = read (urand_fd, buf + done, len - done);
++          if (r <= 0)
++            break;
++          done += (gsize) r;
++        }
++      close (urand_fd);
++    }
++
++  for (gsize i = done; i < len; i++)
++    buf[i] = (guint8) g_random_int_range (0, 256);
++}
++
+ static void
+ crfpmoc_init_keys (FpiDeviceCrfpMoc *self)
+ {
+@@ -1041,14 +1195,41 @@
+     {
+       memcpy (self->seed, CRFPMOC_DEFAULT_SEED, sizeof (self->seed));
+       memcpy (self->context, CRFPMOC_DEFAULT_CONTEXT, sizeof (self->context));
++      return;
+     }
+-  else
++
++  g_autofree gchar *stored = NULL;
++  gsize stored_len = 0;
++  const gsize expected_len = sizeof (self->seed) + sizeof (self->context);
++
++  if (g_file_get_contents (CRFPMOC_KEYS_PATH, &stored, &stored_len, NULL) &&
++      stored_len == expected_len)
+     {
+-      for (size_t i = 0; i < sizeof (self->seed); i++)
+-        self->seed[i] = (guint8) g_random_int_range (0, 256);
++      memcpy (self->seed, stored, sizeof (self->seed));
++      memcpy (self->context, stored + sizeof (self->seed), sizeof (self->context));
++      fp_dbg ("Loaded persistent crfpmoc seed/context from %s", CRFPMOC_KEYS_PATH);
++      return;
++    }
+ 
+-      for (size_t i = 0; i < sizeof (self->context); i++)
+-        self->context[i] = (guint8) g_random_int_range (0, 256);
++  crfpmoc_fill_random (self->seed, sizeof (self->seed));
++  crfpmoc_fill_random (self->context, sizeof (self->context));
++
++  int fd = open (CRFPMOC_KEYS_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++  if (fd >= 0)
++    {
++      guint8 combined[CRFPMOC_FP_CONTEXT_TPM_BYTES + CRFPMOC_FP_CONTEXT_USERID_BYTES];
++      memcpy (combined, self->seed, sizeof (self->seed));
++      memcpy (combined + sizeof (self->seed), self->context, sizeof (self->context));
++      ssize_t w = write (fd, combined, sizeof (combined));
++      close (fd);
++      if (w == (ssize_t) sizeof (combined))
++        fp_dbg ("Saved new persistent crfpmoc seed/context to %s", CRFPMOC_KEYS_PATH);
++      else
++        fp_warn ("Failed to write complete crfpmoc keys to %s", CRFPMOC_KEYS_PATH);
++    }
++  else
++    {
++      fp_warn ("Failed to persist crfpmoc keys to %s: %s", CRFPMOC_KEYS_PATH, g_strerror (errno));
+     }
+ }
+ 
+@@ -1160,7 +1341,6 @@
+   FpiDeviceCrfpMoc *self = FPI_DEVICE_CRFPMOC (device);
+   DownloadData *ddata;
+   FpiSsm *sub;
+-  struct crfpmoc_ec_response_fp_info *info;
+   guint16 enrolled_templates;
+ 
+   if (!crfpmoc_ec_transfer_submit_finish (res, &error))
+@@ -1171,8 +1351,7 @@
+       return;
+     }
+ 
+-  info = (struct crfpmoc_ec_response_fp_info *) transfer->indata;
+-  enrolled_templates = info->template_valid;
++  crfpmoc_get_fp_info_template_counts (self, transfer->indata, &enrolled_templates, NULL);
+   fp_dbg ("Number of enrolled templates is: %d", enrolled_templates);
+ 
+   if (enrolled_templates == 0)
+@@ -1203,7 +1382,7 @@
+   CrfpMocEcTransfer *stats_transfer;
+   FpiSsm *ssm = user_data;
+   FpDevice *device = fpi_ssm_get_device (ssm);
+-  struct crfpmoc_ec_response_fp_info *info;
++  FpiDeviceCrfpMoc *self = FPI_DEVICE_CRFPMOC (device);
+   guint16 enrolled_templates;
+ 
+   if (!crfpmoc_ec_transfer_submit_finish (res, &error))
+@@ -1212,8 +1391,7 @@
+       return;
+     }
+ 
+-  info = (struct crfpmoc_ec_response_fp_info *) transfer->indata;
+-  enrolled_templates = info->template_valid;
++  crfpmoc_get_fp_info_template_counts (self, transfer->indata, &enrolled_templates, NULL);
+ 
+   fp_dbg ("handle_verify_check: enrolled templates: %d", enrolled_templates);
+ 
+@@ -1339,7 +1517,8 @@
+   CrfpMocEcTransfer *transfer;
+ 
+   transfer = crfpmoc_ec_transfer_new_cmd (device, CRFPMOC_EC_CMD_FP_MODE, 0,
+-                                          &p, sizeof (p), 0);
++                                          &p, sizeof (p),
++                                          sizeof (struct crfpmoc_ec_response_fp_mode));
+   crfpmoc_ec_transfer_submit_cmd (transfer, NULL, crfpmoc_ssm_ec_transfer_cb, ssm);
+ }
+ 
+@@ -1422,8 +1601,7 @@
+   FpDevice *device = fpi_ssm_get_device (ssm);
+   CrfpMocEcTransfer *transfer;
+ 
+-  transfer = crfpmoc_ec_transfer_new_cmd (device, CRFPMOC_EC_CMD_FP_INFO, 1,
+-                                          NULL, 0, sizeof (struct crfpmoc_ec_response_fp_info));
++  transfer = crfpmoc_fp_info_transfer_new (device);
+   crfpmoc_ec_transfer_submit_cmd (transfer, fpi_device_get_cancellable (device),
+                                   crfpmoc_commit_fp_info_cb, ssm);
+ }
+@@ -1433,7 +1611,9 @@
+ {
+   g_autoptr(GError) error = NULL;
+   FpiSsm *ssm = user_data;
+-  struct crfpmoc_ec_response_fp_info *info;
++  FpDevice *device = fpi_ssm_get_device (ssm);
++  FpiDeviceCrfpMoc *self = FPI_DEVICE_CRFPMOC (device);
++  guint16 template_valid, template_max;
+ 
+   if (!crfpmoc_ec_transfer_submit_finish (res, &error))
+     {
+@@ -1441,18 +1621,18 @@
+       return;
+     }
+ 
+-  info = (struct crfpmoc_ec_response_fp_info *) transfer->indata;
++  crfpmoc_get_fp_info_template_counts (self, transfer->indata, &template_valid, &template_max);
+   fp_dbg ("handle_enroll_check_capacity: enrolled %d of %d templates",
+-          info->template_valid, info->template_max);
++          template_valid, template_max);
+ 
+-  if (info->template_max != 0 && info->template_valid >= info->template_max)
++  if (template_max != 0 && template_valid >= template_max)
+     {
+       fpi_ssm_mark_failed (ssm,
+                            fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_FULL,
+                                                      "On-device storage is full "
+                                                      "(%d of %d templates enrolled)",
+-                                                     info->template_valid,
+-                                                     info->template_max));
++                                                     template_valid,
++                                                     template_max));
+       return;
+     }
+ 
+@@ -1465,8 +1645,7 @@
+   FpDevice *device = fpi_ssm_get_device (ssm);
+   CrfpMocEcTransfer *transfer;
+ 
+-  transfer = crfpmoc_ec_transfer_new_cmd (device, CRFPMOC_EC_CMD_FP_INFO, 1,
+-                                          NULL, 0, sizeof (struct crfpmoc_ec_response_fp_info));
++  transfer = crfpmoc_fp_info_transfer_new (device);
+   crfpmoc_ec_transfer_submit_cmd (transfer, fpi_device_get_cancellable (device),
+                                   crfpmoc_enroll_capacity_cb, ssm);
+ }
+@@ -1611,7 +1790,8 @@
+   CrfpMocEcTransfer *transfer;
+ 
+   transfer = crfpmoc_ec_transfer_new_cmd (device, CRFPMOC_EC_CMD_FP_MODE, 0,
+-                                          &p, sizeof (p), 0);
++                                          &p, sizeof (p),
++                                          sizeof (struct crfpmoc_ec_response_fp_mode));
+   crfpmoc_ec_transfer_submit_cmd (transfer, NULL, crfpmoc_ssm_ec_transfer_cb, ssm);
+ }
+ 
+@@ -1714,8 +1894,7 @@
+   FpDevice *device = fpi_ssm_get_device (ssm);
+   CrfpMocEcTransfer *transfer;
+ 
+-  transfer = crfpmoc_ec_transfer_new_cmd (device, CRFPMOC_EC_CMD_FP_INFO, 1,
+-                                          NULL, 0, sizeof (struct crfpmoc_ec_response_fp_info));
++  transfer = crfpmoc_fp_info_transfer_new (device);
+   crfpmoc_ec_transfer_submit_cmd (transfer, fpi_device_get_cancellable (device),
+                                   crfpmoc_verify_fp_info_cb, ssm);
+ }
+@@ -1841,7 +2020,8 @@
+       data->clear_step = 0;
+ 
+       transfer = crfpmoc_ec_transfer_new_cmd (device, CRFPMOC_EC_CMD_FP_MODE, 0,
+-                                              &p, sizeof (p), 0);
++                                              &p, sizeof (p),
++                                              sizeof (struct crfpmoc_ec_response_fp_mode));
+       crfpmoc_ec_transfer_submit_cmd (transfer, fpi_device_get_cancellable (device),
+                                       crfpmoc_clear_storage_cb, ssm);
+       break;

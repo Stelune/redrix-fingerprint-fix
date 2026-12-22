@@ -1,0 +1,8 @@
+# makepkg build artifacts
+src/src/
+src/pkg/
+src/*.tar.gz
+src/*.pkg.tar.*
+*.swp
+*~
+.DS_Store
